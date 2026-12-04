@@ -45,6 +45,7 @@ const SEMANTIC_TYPES: &[&str] = &[
     "go_version",
     "version",
     "file_path",
+    "indirect",
 ];
 
 fn is_semantic(node_type: &str) -> bool {
@@ -133,6 +134,44 @@ fn label_for(node: &CstNode) -> String {
     }
 }
 
+/// cmd/go's test for the `// indirect` marker on a requirement's line (`isIndirect` in
+/// golang.org/x/mod/modfile): the comment's words after `//` are exactly `indirect`, or
+/// start with `indirect;` followed by more text.
+fn is_indirect_marker(comment: &str) -> bool {
+    let words: Vec<&str> = comment
+        .strip_prefix("//")
+        .unwrap_or(comment)
+        .split_whitespace()
+        .collect();
+    (words.len() == 1 && words[0] == "indirect") || (words.len() > 1 && words[0] == "indirect;")
+}
+
+/// `// indirect` after a requirement is not an ordinary comment: cmd/go reads it as the
+/// requirement's Indirect flag (`go mod edit -json`), and `go mod tidy` maintains it. A
+/// comment child of `require_spec` sits on the spec's own line (it is the line's suffix
+/// comment), so when it is the marker it becomes an `indirect` node, normalised so that
+/// `// indirect` and `//indirect` are the same flag (gomod-parser#4). Other comments stay
+/// non-semantic.
+fn mark_indirect_requirements(node: &mut CstNode) {
+    if node.node_type == "require_spec" {
+        if let Some(comment) = node
+            .children
+            .iter_mut()
+            .find(|child| child.node_type == "comment")
+        {
+            if is_indirect_marker(comment.text_or_empty()) {
+                comment.node_type = "indirect".to_string();
+                comment.text = Some("indirect".to_string());
+                comment.children.clear();
+            }
+        }
+        return;
+    }
+    for child in &mut node.children {
+        mark_indirect_requirements(child);
+    }
+}
+
 fn parse_source(source: &str) -> Result<CstNode, String> {
     let mut parser = tree_sitter::Parser::new();
     let lang = tree_sitter_gomod::LANGUAGE.into();
@@ -142,7 +181,9 @@ fn parse_source(source: &str) -> Result<CstNode, String> {
     let tree = parser
         .parse(source, None)
         .ok_or_else(|| "tree-sitter failed to parse go.mod".to_string())?;
-    Ok(node_to_cst(tree.root_node(), source.as_bytes()))
+    let mut cst = node_to_cst(tree.root_node(), source.as_bytes());
+    mark_indirect_requirements(&mut cst);
+    Ok(cst)
 }
 
 fn process_impl(source: &str) -> String {
@@ -250,6 +291,57 @@ mod tests {
         let mut modules = Vec::new();
         labels_by_type(&root, "module_directive", &mut modules);
         assert_eq!(modules, vec!["example.com/app".to_string()], "modules: {modules:?}");
+    }
+
+    fn require_specs(source: &str) -> Vec<(String, bool)> {
+        fn walk(node: &SemanticNode, out: &mut Vec<(String, bool)>) {
+            if node.node_type == "require_spec" {
+                let indirect = node.children.iter().any(|c| c.node_type == "indirect");
+                out.push((node.label.clone(), indirect));
+            }
+            for child in &node.children {
+                walk(child, out);
+            }
+        }
+        let root: SemanticNode = serde_json::from_str(&process_impl(source)).unwrap();
+        let mut out = Vec::new();
+        walk(&root, &mut out);
+        out
+    }
+
+    #[test]
+    fn indirect_marker_is_an_attribute_of_the_requirement() {
+        // gomod-parser#4: `// indirect` was dropped with the other comments, so adding or
+        // removing it diffed as style-only. cmd/go's rule: the words after `//` are exactly
+        // `indirect`, or start with `indirect;`.
+        let direct = "module example.com/m\n\ngo 1.21\n\nrequire a.b/c v1.0.0\n";
+        let indirect = "module example.com/m\n\ngo 1.21\n\nrequire a.b/c v1.0.0 // indirect\n";
+        assert_eq!(require_specs(direct), vec![("a.b/c".to_string(), false)]);
+        assert_eq!(require_specs(indirect), vec![("a.b/c".to_string(), true)]);
+        let old: SemanticNode = serde_json::from_str(&process_impl(direct)).unwrap();
+        let new: SemanticNode = serde_json::from_str(&process_impl(indirect)).unwrap();
+        assert_ne!(old.structural_hash, new.structural_hash);
+
+        let block = "module m\nrequire (\n\ta.b/c v1.0.0 // indirect\n\tx.y/z v1.0.0 // indirect; why\n\tq.r/s v1.0.0 //indirect\n\tn.o/p v1.0.0 // indirect use\n\t// indirect\n\tt.u/v v1.0.0\n\tk.l/m v1.0.0 // pinned\n)\n";
+        let flags: Vec<(String, bool)> = [
+            ("a.b/c", true),
+            ("x.y/z", true),
+            ("q.r/s", true),
+            ("n.o/p", false),
+            ("t.u/v", false),
+            ("k.l/m", false),
+        ]
+        .iter()
+        .map(|(path, flag)| (path.to_string(), *flag))
+        .collect();
+        assert_eq!(require_specs(block), flags);
+
+        // The marker's spelling is not part of the flag.
+        let spaced: SemanticNode = serde_json::from_str(&process_impl(indirect)).unwrap();
+        let tight: SemanticNode =
+            serde_json::from_str(&process_impl(&indirect.replace("// indirect", "//indirect")))
+                .unwrap();
+        assert_eq!(spaced.structural_hash, tight.structural_hash);
     }
 
     #[test]
