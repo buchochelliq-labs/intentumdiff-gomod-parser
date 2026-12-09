@@ -253,6 +253,31 @@ export!(GomodParser);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn compliance_process(source: &str) -> String {
+        GomodParser::process(source.to_string(), "gomod".to_string(), String::new())
+    }
+
+    fn compliance_detect(filename: &str, content: &str) -> String {
+        GomodParser::detect_language(filename.to_string(), content.to_string())
+    }
+
+    intentumdiff_plugin_sdk::plugin_compliance_tests! {
+        process: compliance_process,
+        detect_fn: compliance_detect,
+        detect_cases: [
+            ("go.mod", "", "gomod"),
+            ("notes.unrecognised-extension", "", ""),
+        ],
+        grammar_id: "gomod",
+        language_ids: ["gomod"],
+        samples: [
+            &GomodParser::example("gomod".to_string()).old,
+            &GomodParser::example("gomod".to_string()).new,
+        ],
+        exported_grammar_id: GomodParser::grammar_id,
+        exported_language_ids: GomodParser::language_ids,
+    }
     use intentumdiff_plugin_sdk::tree::SemanticNode;
 
     fn labels_by_type(node: &SemanticNode, node_type: &str, out: &mut Vec<String>) {
